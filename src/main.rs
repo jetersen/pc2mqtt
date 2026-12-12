@@ -3,6 +3,7 @@
 
 mod audio;
 mod deployment;
+mod storage;
 mod updates;
 
 use rumqttc::{AsyncClient, Event, LastWill, MqttOptions, Packet, QoS};
@@ -364,6 +365,18 @@ fn mqtt_options(cfg: &Config, topics: &Topics) -> MqttOptions {
     opts
 }
 
+async fn publish_discovery(client: &AsyncClient, discoveries: &[(String, bytes::Bytes)]) {
+    for (topic, payload) in discoveries {
+        if !rumqttc::valid_topic(topic) {
+            continue;
+        }
+        client
+            .publish_bytes(topic, QoS::AtLeastOnce, true, payload.clone())
+            .await
+            .ok();
+    }
+}
+
 async fn run_mqtt(cfg: Config) {
     let topics = Topics::new(&cfg);
     let opts = mqtt_options(&cfg, &topics);
@@ -381,6 +394,11 @@ async fn run_mqtt(cfg: Config) {
     });
     let audio = audio::Audio::start(client.clone(), &cfg);
     let mut discoveries = discovery_payloads(&cfg, &topics);
+    let storage_topic = (std::env::var("PC2MQTT_STORAGE").as_deref() == Ok("1")).then(|| {
+        discoveries.extend(storage::discovery(&cfg));
+        format!("{}/storage/state", cfg.device_name)
+    });
+    let mut reporter = None;
     if audio.is_some() {
         discoveries.push(audio::discovery(&cfg));
     }
@@ -403,16 +421,7 @@ async fn run_mqtt(cfg: Config) {
                     updates.connected();
                 }
 
-                for (topic, payload) in &discoveries {
-                    if !rumqttc::valid_topic(topic) {
-                        continue;
-                    }
-                    client
-                        .publish_bytes(topic, QoS::AtLeastOnce, true, payload.clone())
-                        .await
-                        .ok();
-                }
-
+                publish_discovery(&client, &discoveries).await;
                 client
                     .try_publish(&topics.availability, QoS::AtLeastOnce, true, "online")
                     .ok();
@@ -428,6 +437,9 @@ async fn run_mqtt(cfg: Config) {
 
                 if let Some(audio) = &audio {
                     audio.connected(&client);
+                }
+                if let Some(topic) = &storage_topic {
+                    reporter = Some(tokio::spawn(storage::report(client.clone(), topic.clone())));
                 }
                 println!("Ready to receive commands");
             }
@@ -457,6 +469,9 @@ async fn run_mqtt(cfg: Config) {
                 if let Some(audio) = &audio {
                     audio.disconnected();
                 }
+                if let Some(task) = reporter.take() {
+                    task.abort();
+                }
                 eprintln!("Connection error: {e} — retrying...");
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
@@ -479,6 +494,7 @@ mod tests {
         };
         let mut payloads = discovery_payloads(&config, &Topics::new(&config));
         payloads.push(audio::discovery(&config));
+        payloads.extend(storage::discovery(&config));
         for (_, payload) in payloads
             .into_iter()
             .filter(|(_, payload)| !payload.is_empty())

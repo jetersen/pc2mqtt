@@ -167,3 +167,11 @@ cargo test --release --target x86_64-unknown-linux-gnu --test mqtt_updates bench
 
 This reports median and 95th-percentile latency and helper calls. It measures the
 MQTT command path with a fixed-output adapter, without changing real audio.
+
+## System disk monitoring
+
+Set `PC2MQTT_STORAGE=1` to report available space on `/` at connection and every
+five minutes. Home Assistant shows free GiB and flags a problem below 10% free.
+Allow writes to `<device_name>/storage/state` and the discovery topics for
+`sensor/<device_id>/<device_name>_storage_free/config` and
+`binary_sensor/<device_id>/<device_name>_storage_low/config`.
