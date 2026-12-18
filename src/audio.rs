@@ -63,6 +63,10 @@ enum Work {
     Publish,
     Set(f64),
     Limit(Limit),
+    Launch {
+        request_id: Box<str>,
+        expires_at: f64,
+    },
 }
 
 fn percentage(value: f64) -> bool {
@@ -102,6 +106,15 @@ fn parse_command(
     let topic = topic.strip_prefix(topics.prefix.as_ref())?;
     if topic == "volume/get" && payload == b"GET" {
         return Some(Work::Read);
+    }
+    if topic == "music/launch" {
+        let request: MusicCommand<'_> = serde_json::from_slice(payload).ok()?;
+        return valid_limit(0.0, &request.request_id, request.expires_at, now).then(|| {
+            Work::Launch {
+                request_id: request.request_id.into_owned().into_boxed_str(),
+                expires_at: request.expires_at,
+            }
+        });
     }
     if topic == "music/set" {
         let request: MusicCommand<'_> = serde_json::from_slice(payload).ok()?;
@@ -408,7 +421,7 @@ impl Worker {
                 )
                 .await
             }
-            Work::Publish | Work::Disconnected => unreachable!(),
+            Work::Publish | Work::Disconnected | Work::Launch { .. } => unreachable!(),
         };
         if epoch != session.borrow().epoch {
             self.clear_confirmation();
@@ -477,7 +490,9 @@ impl Worker {
         mut session: watch::Receiver<Session>,
         client: AsyncClient,
         topic: String,
+        launcher: Option<(PathBuf, String)>,
     ) {
+        let mut last_launch = None;
         while let Some(accepted) = self.next(&mut receiver, &mut session).await {
             let current = *session.borrow();
             if accepted.session.epoch != current.epoch {
@@ -489,6 +504,36 @@ impl Worker {
             if let Work::Limit(request) = &accepted.work
                 && !limit_valid(request, now())
             {
+                continue;
+            }
+            if let Work::Launch {
+                request_id,
+                expires_at,
+            } = accepted.work
+            {
+                if let Some((launcher, reply_topic)) = &launcher
+                    && valid_limit(0.0, &request_id, expires_at, now())
+                    && last_launch.as_ref() != Some(&request_id)
+                {
+                    let result = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        tokio::process::Command::new(launcher)
+                            .kill_on_drop(true)
+                            .status(),
+                    )
+                    .await;
+                    let queued = matches!(result, Ok(Ok(status)) if status.success());
+                    if !queued {
+                        eprintln!("Music Assistant launch request failed: {result:?}");
+                    }
+                    let reply = serde_json::json!({ "request_id": request_id, "queued": queued });
+                    last_launch = Some(request_id);
+                    if session.borrow().epoch == current.epoch {
+                        client
+                            .try_publish(reply_topic, QoS::AtLeastOnce, false, reply.to_string())
+                            .ok();
+                    }
+                }
                 continue;
             }
             self.perform(accepted.work, &program, &session).await;
@@ -508,6 +553,7 @@ pub struct Audio {
     topics: Topics,
     work: tokio::sync::mpsc::Sender<Accepted>,
     session: watch::Sender<Session>,
+    launch_enabled: bool,
 }
 impl Audio {
     pub fn start(client: AsyncClient, cfg: &Config) -> Option<Self> {
@@ -520,11 +566,21 @@ impl Audio {
         let state_topic = topics.topic("volume/state");
         let (sender, receiver) = tokio::sync::mpsc::channel(8);
         let (session, sessions) = watch::channel(Session::default());
-        tokio::spawn(Worker::new().run(receiver, program, sessions, client, state_topic));
+        let launcher = std::env::var_os("PC2MQTT_MUSIC_LAUNCH_COMMAND").map(|path| {
+            let path = PathBuf::from(path);
+            assert!(
+                path.is_absolute(),
+                "PC2MQTT_MUSIC_LAUNCH_COMMAND must be absolute"
+            );
+            (path, topics.topic("music/launch/state"))
+        });
+        let launch_enabled = launcher.is_some();
+        tokio::spawn(Worker::new().run(receiver, program, sessions, client, state_topic, launcher));
         Some(Self {
             topics,
             work: sender,
             session,
+            launch_enabled,
         })
     }
 
@@ -533,7 +589,11 @@ impl Audio {
             state.epoch = state.epoch.wrapping_add(1);
             state.connected = true;
         });
-        for suffix in ["volume/set", "volume/limit", "volume/get", "music/set"] {
+        let launch = self.launch_enabled.then_some("music/launch");
+        for suffix in ["volume/set", "volume/limit", "volume/get", "music/set"]
+            .into_iter()
+            .chain(launch)
+        {
             client
                 .try_subscribe(self.topics.topic(suffix), QoS::AtLeastOnce)
                 .ok();
@@ -541,6 +601,9 @@ impl Audio {
     }
 
     pub fn handle(&self, publish: &Publish) {
+        if !self.launch_enabled && publish.topic == self.topics.topic("music/launch") {
+            return;
+        }
         if let Some(work) = parse_command(
             &publish.topic,
             &publish.payload,
@@ -632,6 +695,22 @@ pub fn discovery(cfg: &Config) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn music_launch_accepts_only_live_valid_requests() {
+        let topics = Topics::new("rocket");
+        let topic = topics.topic("music/launch");
+        let valid = br#"{"request_id":"launch-1","expires_at":105}"#;
+        assert!(matches!(
+            parse_command(&topic, valid, false, &topics, 100.0),
+            Some(Work::Launch { .. })
+        ));
+        assert!(parse_command(&topic, valid, true, &topics, 100.0).is_none());
+        assert!(parse_command(&topic, valid, false, &topics, 105.0).is_none());
+        assert!(parse_command(&topic, valid, false, &topics, 40.0).is_none());
+        let extra = br#"{"request_id":"launch-1","expires_at":105,"command":"other"}"#;
+        assert!(parse_command(&topic, extra, false, &topics, 100.0).is_none());
+    }
 
     #[test]
     fn reads_volume_and_mute_without_hiding_amplification() {
